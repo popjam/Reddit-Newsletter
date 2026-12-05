@@ -12,12 +12,24 @@
  *                                  holds what both share (user-config.shared.json), and can't be run
  *   .../newsletter/issues          the issues on Google Drive, newest first
  *   .../newsletter/bridge          when this PC was last heard from
+ *   .../newsletter/schedule/<p>    when to run a profile by itself (the phone writes it):
+ *                                  {repeat: "off"|"daily"|"weekly", weekday: 1-7 (Monday 1), time: "HH:MM",
+ *                                   updatedAt, once: {<id>: at | {at, send}}}; each one-off is removed once
+ *                                  run or skipped. A run the PC slept through starts when it wakes within
+ *                                  2 hours, else it's skipped.
+ *   .../newsletter/scheduleState/<p>  {lastRepeat}: the last repeat time dealt with, so it runs once
  * where ... is /lockdown/<key>.
  *
- * Finished issues are copied to Google Drive (G:\My Drive\JLauncher\Newsletter by default), where
- * the phone reads them.
+ * Requests: {type: "delete", files: [...]} also deletes issues (and their contents files) from Drive.
+ * A run request or one-off with send: false makes the book without emailing it (for tests).
  *
- * Settings: %LOCALAPPDATA%\JLauncher\newsletter-bridge.json, {"url": "...", "key": "..."} at least.
+ * Finished issues are copied to Google Drive (G:\My Drive\JLauncher\Newsletter by default), where
+ * the phone reads them, each with a contents file beside it (<issue>.json: its subreddits and stories,
+ * with scores, comment counts and each story's page in the book) for the phone's lists.
+ *
+ * Settings: %LOCALAPPDATA%\JLauncher\newsletter-bridge.json, {"url": "...", "key": "..."} at least, or the
+ * file JLAUNCHER_BRIDGE_SETTINGS names (its folder then holds the log and progress files too). Optional:
+ * "driveFolder", "profiles" ({daily: file, weekly: file}), "keep", and "email": false to never email.
  * Started at sign-in by the scheduled task install-jlauncher-bridge.ps1 adds.
  *
  *   node jlauncher-bridge.js            run until stopped
@@ -38,6 +50,8 @@ const POLL_MS = 10_000;
 const PROGRESS_MS = 2_000;
 const HEARTBEAT_MS = 5 * 60_000;
 const REQUEST_MAX_AGE_MS = 60 * 60_000;
+/** How late a scheduled run may still start, when the PC was asleep at its time */
+export const CATCH_UP_MS = 2 * 60 * 60_000;
 
 // --- Settings the phone can see and change ---
 
@@ -215,6 +229,91 @@ export function percentOf(progress) {
     }
 }
 
+// --- Scheduled runs ---
+
+/** "HH:MM" as [hours, minutes], or null */
+function parseTime(time) {
+    const m = /^(\d{1,2}):(\d{2})$/.exec(typeof time === 'string' ? time.trim() : '');
+    if (!m) return null;
+    const h = Number(m[1]);
+    const min = Number(m[2]);
+    return h <= 23 && min <= 59 ? [h, min] : null;
+}
+
+/**
+ * The latest time at or before [now] (a Date, local time) that the repeat in [schedule] falls on, as
+ * epoch ms, or null when it's off or unreadable. Weekday 1 is Monday, 7 Sunday.
+ */
+export function lastRepeat(schedule, now) {
+    const repeat = schedule?.repeat;
+    if (repeat !== 'daily' && repeat !== 'weekly') return null;
+    const time = parseTime(schedule.time);
+    if (!time) return null;
+    const at = new Date(now.getFullYear(), now.getMonth(), now.getDate(), time[0], time[1], 0, 0);
+    if (repeat === 'daily') {
+        if (at > now) at.setDate(at.getDate() - 1);
+        return at.getTime();
+    }
+    const weekday = Number(schedule.weekday);
+    if (!(weekday >= 1 && weekday <= 7)) return null;
+    // JavaScript's days run from Sunday 0
+    const target = weekday % 7;
+    let back = (at.getDay() - target + 7) % 7;
+    at.setDate(at.getDate() - back);
+    if (at > now) at.setDate(at.getDate() - 7);
+    return at.getTime();
+}
+
+/** A one-off's time and whether it emails the book: from `at` or `{at, send}` */
+function onceEntry(value) {
+    if (typeof value === 'number') return { at: value, send: true };
+    if (value && typeof value === 'object' && typeof value.at === 'number') return { at: value.at, send: value.send !== false };
+    return null;
+}
+
+/**
+ * What [schedule] (one profile's) asks for at [now] (epoch ms), given [state] ({lastRepeat}):
+ *   run:  null, or {kind: "repeat"|"once", at, send, id?} - the run due now (the earliest due);
+ *   drop: one-off ids to remove (due and run, too late to catch up, or unreadable);
+ *   lastRepeat: the repeat time now dealt with (run or skipped), to keep in the state.
+ * A time is due from when it comes until CATCH_UP_MS after; later than that it's skipped. A repeat is
+ * never run for a time before the schedule was last changed (updatedAt) or already dealt with.
+ */
+export function scheduleDue(schedule, state, now) {
+    const out = { run: null, drop: [], lastRepeat: state?.lastRepeat ?? null };
+    if (!schedule || typeof schedule !== 'object') return out;
+    const due = [];
+    for (const [id, value] of Object.entries(schedule.once ?? {})) {
+        const entry = onceEntry(value);
+        if (!entry) { out.drop.push(id); continue; }
+        if (entry.at > now) continue;
+        if (now - entry.at > CATCH_UP_MS) out.drop.push(id);
+        else due.push({ kind: 'once', id, at: entry.at, send: entry.send });
+    }
+    const last = lastRepeat(schedule, new Date(now));
+    if (last !== null && last > (state?.lastRepeat ?? 0) && last > (Number(schedule.updatedAt) || 0)) {
+        if (now - last <= CATCH_UP_MS) due.push({ kind: 'repeat', at: last, send: true });
+        else out.lastRepeat = last;
+    }
+    due.sort((a, b) => a.at - b.at);
+    out.run = due[0] ?? null;
+    if (out.run?.kind === 'once') out.drop.push(out.run.id);
+    if (out.run?.kind === 'repeat') out.lastRepeat = out.run.at;
+    // A repeat and a one-off due together are one run
+    if (out.run) for (const d of due.slice(1)) {
+        if (d.kind === 'once') out.drop.push(d.id);
+        else out.lastRepeat = d.at;
+    }
+    return out;
+}
+
+// --- An issue's contents, for the phone's lists ---
+
+/** The contents file's name for an issue's file: "daily_2026-11-23_21-40.json" */
+export function contentsName(issueFile) {
+    return issueFile.replace(/\.epub$/, '.json');
+}
+
 // --- Issues on Drive ---
 
 const ISSUE_RE = /^(daily|weekly|[a-z0-9-]+)_(\d{4}-\d{2}-\d{2})_(\d{2})-(\d{2})\.epub$/;
@@ -270,11 +369,14 @@ class Bridge {
         this.keep = { daily: 7, weekly: 4, ...(settings.keep ?? {}) };
         this.profiles = { daily: 'user-config.daily.json', weekly: 'user-config.json', ...(settings.profiles ?? {}) };
         this.local = settings.localFolder;
+        // "email": false in the settings makes every run without emailing it (a test bridge)
+        this.email = settings.email !== false;
         this.child = null;
         this.run = null;
         this.pendingCopies = [];
         this.lastHeartbeat = 0;
         this.lastProfilesSent = {};
+        this.scheduleState = {};
     }
 
     log(message) {
@@ -382,16 +484,18 @@ class Bridge {
         const logFile = path.join(__dirname, 'newsletter-log.txt');
         try { fs.rmSync(logFile, { force: true }); } catch { /* none */ }
 
-        this.run = { id, profile: req.profile, progressFile, logFile, startedAt: Date.now(), stopped: false, lastProgress: '' };
-        this.child = spawn(process.execPath, ['--no-deprecation', 'index.js', '--send'], {
+        const send = req.send !== false && this.email;
+        this.run = { id, profile: req.profile, progressFile, logFile, startedAt: Date.now(), stopped: false, lastProgress: '', send };
+        this.child = spawn(process.execPath, ['--no-deprecation', 'index.js', ...(send ? ['--send'] : [])], {
             cwd: __dirname,
             windowsHide: true,
             stdio: 'ignore',
             env: { ...process.env, REDDIT_CONFIG: this.profiles[req.profile], NEWSLETTER_PROGRESS_FILE: progressFile, LOG_FILE: logFile },
         });
-        this.log(`Started ${req.profile} (pid ${this.child.pid})`);
+        this.log(`Started ${req.profile}${send ? '' : ' without emailing it'}${req.scheduled ? ' (scheduled)' : ''} (pid ${this.child.pid})`);
         this.status = {};
-        await this.setStatus({ state: 'running', profile: req.profile, requestId: id, startedAt: this.run.startedAt, stage: 'starting', percent: 0 });
+        await this.setStatus({ state: 'running', profile: req.profile, requestId: id, startedAt: this.run.startedAt, stage: 'starting', percent: 0,
+            scheduled: req.scheduled === true });
 
         this.child.on('exit', code => { this.finishRun(code).catch(e => this.log(`Finishing the run failed: ${e.message}`)); });
         this.progressTimer = setInterval(() => this.checkProgress().catch(e => this.log(`Progress: ${e.message}`)), PROGRESS_MS);
@@ -444,7 +548,11 @@ class Bridge {
 
         const epub = progress?.epub;
         if (epub && fs.existsSync(path.join(__dirname, epub))) {
-            this.pendingCopies.push({ from: path.join(__dirname, epub), name: issueName(run.profile, epub) });
+            const name = issueName(run.profile, epub);
+            // The contents file first, so the phone has it by the time it sees the issue
+            const contents = path.join(__dirname, contentsName(epub));
+            if (fs.existsSync(contents)) this.pendingCopies.push({ from: contents, name: contentsName(name) });
+            this.pendingCopies.push({ from: path.join(__dirname, epub), name });
         }
         const sent = code === 0 && progress?.stage === 'done';
         const state = run.stopped ? 'stopped' : sent ? 'sent' : 'failed';
@@ -477,12 +585,54 @@ class Bridge {
         const { kept, extra } = sortIssues(files, this.keep);
         for (const issue of extra) {
             fs.rmSync(path.join(this.drive, issue.file), { force: true });
+            fs.rmSync(path.join(this.drive, contentsName(issue.file)), { force: true });
             this.log(`Removed old issue ${issue.file}`);
         }
         const listing = JSON.stringify(kept);
         if (listing !== this.lastIssues) {
             await this.request('PUT', 'issues', kept.length ? kept : null);
             this.lastIssues = listing;
+        }
+    }
+
+    /** Deletes the issues [files] (only issue files) and their contents files from Drive */
+    async deleteIssues(files) {
+        if (!fs.existsSync(this.drive)) return;
+        for (const file of asList(files)) {
+            if (typeof file !== 'string' || !ISSUE_RE.test(file) || path.basename(file) !== file) continue;
+            fs.rmSync(path.join(this.drive, file), { force: true });
+            fs.rmSync(path.join(this.drive, contentsName(file)), { force: true });
+            this.log(`Deleted ${file} from the phone`);
+        }
+        this.lastIssues = null;
+        await this.syncIssues();
+    }
+
+    // Scheduled runs
+
+    async checkSchedule() {
+        const schedules = (await this.request('GET', 'schedule')) ?? {};
+        const now = Date.now();
+        for (const profile of Object.keys(this.profiles)) {
+            const schedule = schedules[profile];
+            if (!schedule) continue;
+            const before = this.scheduleState[profile] ?? {};
+            const due = scheduleDue(schedule, before, now);
+            // A run going: what's due waits for it (until it's too late)
+            if (due.run && this.child) continue;
+            for (const id of due.drop) {
+                if (id === due.run?.id) continue;
+                await this.request('DELETE', `schedule/${profile}/once/${id}`);
+                this.log(`Skipped the ${profile} run set for ${new Date(onceEntry(schedule.once?.[id])?.at ?? 0).toLocaleString()}: the PC was away`);
+            }
+            if (due.lastRepeat !== (before.lastRepeat ?? null)) {
+                this.scheduleState[profile] = { ...before, lastRepeat: due.lastRepeat };
+                await this.request('PUT', `scheduleState/${profile}`, this.scheduleState[profile]);
+            }
+            if (!due.run) continue;
+            if (due.run.kind === 'once') await this.request('DELETE', `schedule/${profile}/once/${due.run.id}`);
+            this.log(`Scheduled ${profile} run for ${new Date(due.run.at).toLocaleString()}`);
+            await this.startRun(`schedule-${profile}-${due.run.at}`, { type: 'run', profile, send: due.run.send, scheduled: true });
         }
     }
 
@@ -507,6 +657,8 @@ class Bridge {
                 await this.stopRun();
             } else if (req.type === 'settings') {
                 await this.applySettingsRequest(req);
+            } else if (req.type === 'delete') {
+                await this.deleteIssues(req.files);
             }
         }
     }
@@ -518,7 +670,7 @@ class Bridge {
     }
 
     async tick() {
-        for (const step of [() => this.checkRequests(), () => this.publishProfiles(), () => this.syncIssues(), () => this.heartbeat()]) {
+        for (const step of [() => this.checkRequests(), () => this.checkSchedule(), () => this.publishProfiles(), () => this.syncIssues(), () => this.heartbeat()]) {
             try { await step(); } catch (e) { this.log(e.message); }
         }
     }
@@ -528,6 +680,7 @@ class Bridge {
         try { this.moveToShared(); } catch (e) { this.log(`Moving the shared settings failed: ${e.message}`); }
         try {
             this.status = (await this.request('GET', 'status')) ?? {};
+            this.scheduleState = (await this.request('GET', 'scheduleState')) ?? {};
             // A run that was going when this PC stopped can't be followed any more
             if (this.status.state === 'running') await this.setStatus({ state: 'failed', message: 'The PC stopped during the run', finishedAt: Date.now() });
             await this.heartbeat(true);
@@ -540,9 +693,10 @@ class Bridge {
 }
 
 function loadBridgeSettings() {
-    const local = path.join(process.env.LOCALAPPDATA ?? path.join(os.homedir(), '.local', 'share'), 'JLauncher');
+    const other = process.env.JLAUNCHER_BRIDGE_SETTINGS;
+    const local = other ? path.dirname(path.resolve(other)) : path.join(process.env.LOCALAPPDATA ?? path.join(os.homedir(), '.local', 'share'), 'JLauncher');
     fs.mkdirSync(local, { recursive: true });
-    const file = path.join(local, 'newsletter-bridge.json');
+    const file = other ? path.resolve(other) : path.join(local, 'newsletter-bridge.json');
     if (!fs.existsSync(file)) {
         console.error(`Missing ${file}. Put {"url": "<Firebase database URL>", "key": "<pairing key>"} in it.`);
         process.exit(1);

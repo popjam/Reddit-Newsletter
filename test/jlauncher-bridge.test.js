@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { cleanSettings, cleanSubreddit, publicSettings, applySettings, moveToShared, percentOf, issueName, sortIssues, scrub } from '../jlauncher-bridge.js';
+import { cleanSettings, cleanSubreddit, publicSettings, applySettings, moveToShared, percentOf, issueName, sortIssues, scrub,
+    scheduleDue, lastRepeat, contentsName, CATCH_UP_MS } from '../jlauncher-bridge.js';
 import { loadUserConfig, splitShared } from '../config-loader.js';
 
 const userConfig = {
@@ -166,4 +167,65 @@ test('issues are named by profile and kept per profile', () => {
 test('secrets are scrubbed from messages', () => {
     assert.equal(scrub('login failed for secret-pass', ['secret-pass']), 'login failed for ***');
     assert.equal(scrub('cookie reddit_session=abc.def; x=1', []), 'cookie reddit_session=***; x=1');
+});
+
+// --- Scheduled runs (local time) ---
+
+const local = (d, h, m = 0) => new Date(2026, 11, d, h, m, 0, 0).getTime(); // December 2026; Sat 5 Dec
+
+test('a daily repeat falls on today or yesterday at its time', () => {
+    const now = new Date(local(5, 10));
+    assert.equal(lastRepeat({ repeat: 'daily', time: '07:30' }, now), local(5, 7, 30));
+    assert.equal(lastRepeat({ repeat: 'daily', time: '21:00' }, now), local(4, 21));
+    assert.equal(lastRepeat({ repeat: 'off', time: '07:00' }, now), null);
+    assert.equal(lastRepeat({ repeat: 'daily', time: '7am' }, now), null);
+});
+
+test('a weekly repeat falls on its weekday', () => {
+    const now = new Date(local(5, 10)); // a Saturday
+    assert.equal(lastRepeat({ repeat: 'weekly', weekday: 6, time: '07:00' }, now), local(5, 7));
+    assert.equal(lastRepeat({ repeat: 'weekly', weekday: 6, time: '18:00' }, now), local(5 - 7, 18));
+    assert.equal(lastRepeat({ repeat: 'weekly', weekday: 1, time: '07:00' }, now), local(5 - 5, 7)); // Monday 30 Nov
+    assert.equal(lastRepeat({ repeat: 'weekly', weekday: 7, time: '07:00' }, now), local(5 - 6, 7)); // Sunday 29 Nov
+    assert.equal(lastRepeat({ repeat: 'weekly', weekday: 0, time: '07:00' }, now), null);
+});
+
+test('a repeat runs once at its time, not for times before it was set', () => {
+    const schedule = { repeat: 'daily', time: '07:00', updatedAt: local(4, 12) };
+    // Not yet today; yesterday's 07:00 was before it was set
+    assert.equal(scheduleDue(schedule, {}, local(5, 6, 59)).run, null);
+    const due = scheduleDue(schedule, {}, local(5, 7, 0));
+    assert.deepEqual(due.run, { kind: 'repeat', at: local(5, 7), send: true });
+    assert.equal(due.lastRepeat, local(5, 7));
+    // Dealt with: not again
+    assert.equal(scheduleDue(schedule, { lastRepeat: local(5, 7) }, local(5, 7, 1)).run, null);
+    // Set after today's time: waits for tomorrow's
+    assert.equal(scheduleDue({ ...schedule, updatedAt: local(5, 8) }, {}, local(5, 9)).run, null);
+});
+
+test('a run slept through starts within two hours, else it is skipped', () => {
+    const schedule = { repeat: 'daily', time: '07:00', updatedAt: 0, once: { a: local(5, 8), b: local(5, 1) } };
+    const woke = scheduleDue(schedule, { lastRepeat: local(4, 7) }, local(5, 8, 30));
+    // The repeat (07:00) and the one-off (08:00) are both due: one run, both dealt with; 01:00 is too late
+    assert.equal(woke.run.kind, 'repeat');
+    assert.deepEqual(woke.drop.sort(), ['a', 'b']);
+    assert.equal(woke.lastRepeat, local(5, 7));
+    const late = scheduleDue({ repeat: 'daily', time: '07:00', updatedAt: 0 }, { lastRepeat: local(4, 7) }, local(5, 7) + CATCH_UP_MS + 1);
+    assert.equal(late.run, null);
+    assert.equal(late.lastRepeat, local(5, 7));
+});
+
+test('one-offs run at their time, without email when asked', () => {
+    const schedule = { repeat: 'off', once: { x: local(5, 12), y: { at: local(5, 11), send: false }, junk: 'soon' } };
+    assert.deepEqual(scheduleDue(schedule, {}, local(5, 10)).run, null);
+    assert.deepEqual(scheduleDue(schedule, {}, local(5, 10)).drop, ['junk']);
+    const due = scheduleDue(schedule, {}, local(5, 11, 5));
+    assert.deepEqual(due.run, { kind: 'once', id: 'y', at: local(5, 11), send: false });
+    assert.deepEqual(due.drop.sort(), ['junk', 'y']);
+    assert.equal(scheduleDue(null, {}, local(5, 11)).run, null);
+});
+
+test('contents files sit beside their issues', () => {
+    assert.equal(contentsName('daily_2026-11-23_21-40.epub'), 'daily_2026-11-23_21-40.json');
+    assert.equal(contentsName(issueName('weekly', 'reddit_2026-11-23_21-40.epub')), 'weekly_2026-11-23_21-40.json');
 });

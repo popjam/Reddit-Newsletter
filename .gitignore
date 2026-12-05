@@ -6,6 +6,7 @@ yarn-error.log*
 
 # Generated files
 *.epub
+reddit_*.json
 *.log
 *.pdf
 

@@ -2085,6 +2085,23 @@ function getDisplayDomain(url) {
     }
 }
 
+/**
+ * The issue's contents for the phone: each subreddit with posts, in the book's order, with its stories'
+ * titles, Reddit scores and comment counts, and each story's page in the book (its path in the zip).
+ */
+function issueContents(subredditsWithPosts, flatPageList) {
+    return {
+        version: 1,
+        subreddits: subredditsWithPosts.filter(sub => sub.posts.length > 0).map(sub => ({
+            name: sub.name,
+            stories: sub.posts.map(post => {
+                const page = flatPageList.find(p => p.type === 'post' && p.post === post);
+                return page ? { title: post.title, score: post.score ?? null, comments: post.numComments ?? null, path: `OEBPS/${page.href}` } : null;
+            }).filter(Boolean),
+        })).filter(sub => sub.stories.length > 0),
+    };
+}
+
 async function createEpub(subredditsWithPosts) {
     // Generate dated cover if enabled
     await generateDatedCover(config, VERBOSE_LOGGING);
@@ -2400,6 +2417,13 @@ ${navPoints}
     const currentEpubPath = path.join(__dirname, currentEpubFilename);
     fs.writeFileSync(currentEpubPath, content);
     log('epub', `EPUB file created successfully as "${currentEpubFilename}"`);
+    // Its contents beside it (<name>.json), for the JLauncher phone app's lists of subreddits and stories
+    try {
+        const contents = issueContents(subredditsWithPosts, flatPageList);
+        fs.writeFileSync(currentEpubPath.replace(/.epub$/, '.json'), JSON.stringify(contents));
+    } catch (e) {
+        log('warn', `Could not write the contents file: ${e.message}`);
+    }
     return currentEpubFilename;
 }
 
@@ -2736,7 +2760,11 @@ async function processSinglePost(entry, currentPostNum, totalPostsInSub, sourceS
             log('debug', `Comment fetch completed for: ${truncate(title, 60)}`);
         }
         log('success', `Finished processing "${truncate(title, 60)}"`);
-        return { title, link: redditLink, description: postContent, comments, subreddit, sourceSubreddit: sourceSubredditName, postIndex: -1, config: { ...resolvedConfig } };
+        // Reddit's score and comment count, for the contents file the JLauncher bridge passes to the phone
+        const score = Number.parseInt(entry['reddit:score']?.[0] ?? rawData?.score ?? '', 10);
+        const numComments = Number.parseInt(entry['reddit:num_comments']?.[0] ?? rawData?.num_comments ?? '', 10);
+        return { title, link: redditLink, description: postContent, comments, subreddit, sourceSubreddit: sourceSubredditName, postIndex: -1, config: { ...resolvedConfig },
+            score: Number.isFinite(score) ? score : null, numComments: Number.isFinite(numComments) ? numComments : null };
     } catch (error) {
         stats.postProcessingFailures++;
         log('error', `Failed to process post "${truncate(entry.title?.[0] || 'Untitled', 50)}": ${error.message}`);
