@@ -361,7 +361,7 @@ export function scrub(text, secrets) {
 
 // --- The bridge ---
 
-class Bridge {
+export class Bridge {
     constructor(settings) {
         this.url = settings.url.trim().replace(/\/+$/, '');
         this.key = settings.key.trim();
@@ -377,6 +377,26 @@ class Bridge {
         this.lastHeartbeat = 0;
         this.lastProfilesSent = {};
         this.scheduleState = {};
+        this.lastDriveStart = 0;
+    }
+
+    /**
+     * Google Drive for desktop isn't running (its drive is missing), as after a reboot when it didn't
+     * start at sign-in: starts it, at most every 5 minutes, so finished issues still reach Drive.
+     */
+    startDrive() {
+        if (process.platform !== 'win32' || Date.now() - this.lastDriveStart < 5 * 60_000) return;
+        this.lastDriveStart = Date.now();
+        const base = path.join(process.env.ProgramFiles ?? 'C:\Program Files', 'Google', 'Drive File Stream');
+        let exe = null;
+        try {
+            const versions = fs.readdirSync(base).filter(v => /^d+(.d+)*$/.test(v))
+                .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+            exe = versions.map(v => path.join(base, v, 'GoogleDriveFS.exe')).find(f => fs.existsSync(f)) ?? null;
+        } catch { /* not installed */ }
+        if (!exe) return this.log('Google Drive is not running and GoogleDriveFS.exe was not found');
+        this.log('Google Drive is not running: starting it');
+        try { spawn(exe, ['--startup_mode'], { detached: true, stdio: 'ignore', windowsHide: true }).unref(); } catch (e) { this.log(`Starting Google Drive failed: ${e.message}`); }
     }
 
     log(message) {
@@ -571,8 +591,14 @@ class Bridge {
     // Issues
 
     async syncIssues() {
-        if (!fs.existsSync(path.dirname(this.drive))) return; // Drive isn't mounted yet; try again later
+        if (!fs.existsSync(path.dirname(this.drive))) {
+            // Drive isn't mounted: start it, tell the phone the issue waits for it, and try again later
+            this.startDrive();
+            if (this.pendingCopies.length && !this.status?.waitingForDrive) await this.setStatus({ waitingForDrive: true });
+            return;
+        }
         fs.mkdirSync(this.drive, { recursive: true });
+        const copying = this.pendingCopies.length > 0;
         while (this.pendingCopies.length) {
             const { from, name } = this.pendingCopies[0];
             if (fs.existsSync(from)) fs.copyFileSync(from, path.join(this.drive, name));
@@ -588,6 +614,7 @@ class Bridge {
             fs.rmSync(path.join(this.drive, contentsName(issue.file)), { force: true });
             this.log(`Removed old issue ${issue.file}`);
         }
+        if (copying && this.status?.waitingForDrive) await this.setStatus({ waitingForDrive: null });
         const listing = JSON.stringify(kept);
         if (listing !== this.lastIssues) {
             await this.request('PUT', 'issues', kept.length ? kept : null);

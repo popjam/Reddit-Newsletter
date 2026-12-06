@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { cleanSettings, cleanSubreddit, publicSettings, applySettings, moveToShared, percentOf, issueName, sortIssues, scrub,
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { Bridge, cleanSettings, cleanSubreddit, publicSettings, applySettings, moveToShared, percentOf, issueName, sortIssues, scrub,
     scheduleDue, lastRepeat, contentsName, CATCH_UP_MS } from '../jlauncher-bridge.js';
 import { loadUserConfig, splitShared } from '../config-loader.js';
 
@@ -228,4 +231,27 @@ test('one-offs run at their time, without email when asked', () => {
 test('contents files sit beside their issues', () => {
     assert.equal(contentsName('daily_2026-11-23_21-40.epub'), 'daily_2026-11-23_21-40.json');
     assert.equal(contentsName(issueName('weekly', 'reddit_2026-11-23_21-40.epub')), 'weekly_2026-11-23_21-40.json');
+});
+
+test('an issue waits for Google Drive when it is not running, then is copied', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nl-drive-'));
+    const root = path.join(tmp, 'drive');
+    const bridge = new Bridge({ url: 'http://x', key: 'k', driveFolder: path.join(root, 'Newsletter'), localFolder: tmp });
+    const puts = [];
+    bridge.request = async (method, p, body) => { puts.push([method, p, body]); };
+    bridge.log = () => {};
+    let started = 0;
+    bridge.startDrive = () => { started++; };
+    const from = path.join(tmp, 'daily.epub');
+    fs.writeFileSync(from, 'x');
+    bridge.status = { state: 'sent' };
+    bridge.pendingCopies.push({ from, name: 'daily_2026-12-06_09-56.epub' });
+    await bridge.syncIssues();
+    assert.equal(started, 1);
+    assert.equal(bridge.status.waitingForDrive, true);
+    fs.mkdirSync(root);
+    await bridge.syncIssues();
+    assert.ok(fs.existsSync(path.join(root, 'Newsletter', 'daily_2026-12-06_09-56.epub')));
+    assert.equal(bridge.status.waitingForDrive, null);
+    fs.rmSync(tmp, { recursive: true, force: true });
 });
