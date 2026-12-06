@@ -7,6 +7,9 @@
  * web API, under the phone's pairing key (inside /lockdown, which the database's rules allow):
  *   .../newsletter/requests/<id>   what the phone asks for, each done once and then removed:
  *                                  {type: "run", profile} | {type: "stop"} | {type: "settings", profile, settings}
+ *                                  | {type: "run", profile: "custom", settings, send}: a one-off run with settings
+ *                                    picked on the phone (checked like a profile's; never secrets), made from a
+ *                                    temporary profile file; its issues are custom_<date>.epub, the last 7 kept
  *   .../newsletter/status          the current or last run: state, profile, stage, percent, epub...
  *   .../newsletter/profiles/<p>    each profile's settings, without email or Reddit credentials; "shared"
  *                                  holds what both share (user-config.shared.json), and can't be run
@@ -66,6 +69,9 @@ export const ENUMS = {
 
 /** The settings both newsletters share, in user-config.shared.json */
 export const SHARED = 'shared';
+
+/** A one-off run with settings sent from the phone (the phone's Custom run); never a profile file of its own */
+export const CUSTOM = 'custom';
 
 /** The per-subreddit settings, with their types; a subreddit can override any of them */
 export const DEFAULT_KEYS = {
@@ -212,6 +218,18 @@ export function moveToShared(profiles) {
         out[name] = rest;
     }
     return { shared, profiles: out };
+}
+
+/**
+ * The Custom run's profile file from the settings the phone sent: only what a profile may set, checked
+ * as for a profile (so no email, Reddit login or other secret can come from the phone), over nothing;
+ * the run reads the shared file and the program's defaults under it as any run does. Null when it names
+ * no usable subreddit.
+ */
+export function customProfile(settings) {
+    const clean = cleanSettings(settings, 'profile');
+    if (!clean.reddit.subreddits?.length) return null;
+    return applySettings({}, settings, 'profile');
 }
 
 // --- Progress ---
@@ -366,7 +384,7 @@ export class Bridge {
         this.url = settings.url.trim().replace(/\/+$/, '');
         this.key = settings.key.trim();
         this.drive = settings.driveFolder ?? 'G:\\My Drive\\JLauncher\\Newsletter';
-        this.keep = { daily: 7, weekly: 4, ...(settings.keep ?? {}) };
+        this.keep = { daily: 7, weekly: 4, [CUSTOM]: 7, ...(settings.keep ?? {}) };
         this.profiles = { daily: 'user-config.daily.json', weekly: 'user-config.json', ...(settings.profiles ?? {}) };
         this.local = settings.localFolder;
         // "email": false in the settings makes every run without emailing it (a test bridge)
@@ -387,10 +405,10 @@ export class Bridge {
     startDrive() {
         if (process.platform !== 'win32' || Date.now() - this.lastDriveStart < 5 * 60_000) return;
         this.lastDriveStart = Date.now();
-        const base = path.join(process.env.ProgramFiles ?? 'C:\Program Files', 'Google', 'Drive File Stream');
+        const base = path.join(process.env.ProgramFiles ?? 'C:\\Program Files', 'Google', 'Drive File Stream');
         let exe = null;
         try {
-            const versions = fs.readdirSync(base).filter(v => /^d+(.d+)*$/.test(v))
+            const versions = fs.readdirSync(base).filter(v => /^\d+(\.\d+)*$/.test(v))
                 .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
             exe = versions.map(v => path.join(base, v, 'GoogleDriveFS.exe')).find(f => fs.existsSync(f)) ?? null;
         } catch { /* not installed */ }
@@ -423,6 +441,8 @@ export class Bridge {
     }
 
     profilePath(profile) {
+        // The Custom run's file is made for each run, beside the bridge's log
+        if (profile === CUSTOM) return path.join(this.local, 'newsletter-custom.json');
         const file = profile === SHARED ? SHARED_FILE : this.profiles[profile];
         return file ? resolve(file) : null;
     }
@@ -493,11 +513,29 @@ export class Bridge {
 
     // Runs
 
+    /**
+     * The profile file a run of [req] reads, writing the Custom run's from its settings first; with no
+     * file, the reason there's nothing to run
+     */
+    prepareRun(req) {
+        if (req.profile === CUSTOM) {
+            const config = customProfile(req.settings);
+            if (!config) return { file: null, message: 'No subreddits for the custom run' };
+            const file = this.profilePath(CUSTOM);
+            fs.mkdirSync(path.dirname(file), { recursive: true });
+            fs.writeFileSync(file, JSON.stringify(config, null, 2));
+            return { file };
+        }
+        const file = req.profile === SHARED ? null : this.profilePath(req.profile);
+        if (!file || !fs.existsSync(file)) return { file: null, message: `No settings file for ${req.profile}` };
+        return { file };
+    }
+
     async startRun(id, req) {
         if (this.child) return this.log(`Run request for ${req.profile} ignored: a run is going`);
-        const file = req.profile === SHARED ? null : this.profilePath(req.profile);
-        if (!file || !fs.existsSync(file)) {
-            return this.setStatus({ state: 'failed', profile: req.profile, message: `No settings file for ${req.profile}`, finishedAt: Date.now(), requestId: id });
+        const { file, message } = this.prepareRun(req);
+        if (!file) {
+            return this.setStatus({ state: 'failed', profile: req.profile, message, finishedAt: Date.now(), requestId: id });
         }
         const progressFile = path.join(this.local, 'newsletter-progress.json');
         try { fs.rmSync(progressFile, { force: true }); } catch { /* none */ }
@@ -510,12 +548,12 @@ export class Bridge {
             cwd: __dirname,
             windowsHide: true,
             stdio: 'ignore',
-            env: { ...process.env, REDDIT_CONFIG: this.profiles[req.profile], NEWSLETTER_PROGRESS_FILE: progressFile, LOG_FILE: logFile },
+            env: { ...process.env, REDDIT_CONFIG: file, NEWSLETTER_PROGRESS_FILE: progressFile, LOG_FILE: logFile },
         });
         this.log(`Started ${req.profile}${send ? '' : ' without emailing it'}${req.scheduled ? ' (scheduled)' : ''} (pid ${this.child.pid})`);
         this.status = {};
         await this.setStatus({ state: 'running', profile: req.profile, requestId: id, startedAt: this.run.startedAt, stage: 'starting', percent: 0,
-            scheduled: req.scheduled === true });
+            scheduled: req.scheduled === true, emailed: send });
 
         this.child.on('exit', code => { this.finishRun(code).catch(e => this.log(`Finishing the run failed: ${e.message}`)); });
         this.progressTimer = setInterval(() => this.checkProgress().catch(e => this.log(`Progress: ${e.message}`)), PROGRESS_MS);

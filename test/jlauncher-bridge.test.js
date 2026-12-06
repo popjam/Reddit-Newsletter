@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Bridge, cleanSettings, cleanSubreddit, publicSettings, applySettings, moveToShared, percentOf, issueName, sortIssues, scrub,
-    scheduleDue, lastRepeat, contentsName, CATCH_UP_MS } from '../jlauncher-bridge.js';
+    scheduleDue, lastRepeat, contentsName, CATCH_UP_MS, CUSTOM, customProfile } from '../jlauncher-bridge.js';
 import { loadUserConfig, splitShared } from '../config-loader.js';
 
 const userConfig = {
@@ -253,5 +253,70 @@ test('an issue waits for Google Drive when it is not running, then is copied', a
     await bridge.syncIssues();
     assert.ok(fs.existsSync(path.join(root, 'Newsletter', 'daily_2026-12-06_09-56.epub')));
     assert.equal(bridge.status.waitingForDrive, null);
+    fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+test('a custom run takes only what a profile may set, and needs a subreddit', () => {
+    const config = customProfile({
+        reddit: {
+            subreddits: ['worldnews', { name: 'science', postsPerSubreddit: 2, password: 'x' }, 'bad name!'],
+            defaults: { postsPerSubreddit: 3, sort: 'top', timeframe: 'week', evil: 1 },
+            randomizeSubredditOrder: true,
+            oauth2: { clientSecret: 'from-phone' },
+            sourceMode: 'rss',
+        },
+        epub: { title: 'Mini', generateDatedCover: false },
+        email: { gmx: { password: 'from-phone' }, kindle: { email: 'evil@kindle.com' } },
+    });
+    assert.deepEqual(config.reddit.subreddits, ['worldnews', { name: 'science', postsPerSubreddit: 2 }]);
+    assert.deepEqual(config.reddit.defaults, { postsPerSubreddit: 3, sort: 'top', timeframe: 'week' });
+    assert.equal(config.reddit.randomizeSubredditOrder, true);
+    assert.equal(config.epub.title, 'Mini');
+    // Nothing secret, shared or unknown comes from the phone
+    const text = JSON.stringify(config);
+    for (const bad of ['from-phone', 'evil', 'oauth2', 'sourceMode', 'generateDatedCover', 'email']) assert.ok(!text.includes(bad), bad);
+    assert.equal(customProfile({ reddit: { subreddits: [] } }), null);
+    assert.equal(customProfile({ reddit: { subreddits: ['no good!'] } }), null);
+    assert.equal(customProfile(null), null);
+});
+
+test('a custom run writes its temporary profile beside the bridge log; a profile run uses its file', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nl-custom-'));
+    const bridge = new Bridge({ url: 'http://x', key: 'k', localFolder: tmp, profiles: { daily: path.join(tmp, 'daily.json') } });
+    const { file } = bridge.prepareRun({ type: 'run', profile: CUSTOM, settings: { reddit: { subreddits: ['news'] } } });
+    assert.equal(file, path.join(tmp, 'newsletter-custom.json'));
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).reddit.subreddits, ['news']);
+    assert.equal(bridge.prepareRun({ type: 'run', profile: CUSTOM, settings: {} }).file, null);
+    // Daily has no file yet
+    assert.match(bridge.prepareRun({ type: 'run', profile: 'daily' }).message, /No settings file/);
+    fs.writeFileSync(path.join(tmp, 'daily.json'), '{}');
+    assert.equal(bridge.prepareRun({ type: 'run', profile: 'daily' }).file, path.join(tmp, 'daily.json'));
+    assert.equal(bridge.prepareRun({ type: 'run', profile: 'shared' }).file, null);
+    fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+test('custom issues are named custom_<date> and the last 7 are kept', () => {
+    assert.equal(issueName(CUSTOM, 'reddit_2026-12-06_09-56.epub'), 'custom_2026-12-06_09-56.epub');
+    const bridge = new Bridge({ url: 'http://x', key: 'k', localFolder: os.tmpdir() });
+    const files = Array.from({ length: 9 }, (_, i) => ({ name: `custom_2026-12-0${i + 1}_10-00.epub`, size: 1 }))
+        .concat([{ name: 'daily_2026-12-01_21-40.epub', size: 2 }]);
+    const { kept, extra } = sortIssues(files, bridge.keep);
+    assert.equal(kept.filter(i => i.profile === CUSTOM).length, 7);
+    assert.equal(kept[0].file, 'custom_2026-12-09_10-00.epub');
+    assert.deepEqual(extra.map(i => i.file), ['custom_2026-12-02_10-00.epub', 'custom_2026-12-01_10-00.epub']);
+    assert.ok(kept.some(i => i.profile === 'daily'));
+});
+
+test('a custom run without subreddits fails before anything starts', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nl-start-'));
+    const bridge = new Bridge({ url: 'http://x', key: 'k', localFolder: tmp, email: false });
+    bridge.request = async () => null;
+    bridge.log = () => {};
+    // Not started for real: a request without subreddits fails before anything runs
+    await bridge.startRun('r1', { type: 'run', profile: CUSTOM, settings: { reddit: { subreddits: [] } } });
+    assert.equal(bridge.child, null);
+    assert.equal(bridge.status.state, 'failed');
+    assert.equal(bridge.status.profile, CUSTOM);
+    assert.match(bridge.status.message, /No subreddits/);
     fs.rmSync(tmp, { recursive: true, force: true });
 });
