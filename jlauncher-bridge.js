@@ -92,7 +92,7 @@ export const DEFAULT_KEYS = {
 };
 
 /** The reddit and epub settings outside the per-subreddit ones: a profile's own, and the shared ones */
-const KEYS = {
+export const KEYS = {
     profile: {
         reddit: { randomizeSubredditOrder: 'bool' },
         epub: { title: 'string' },
