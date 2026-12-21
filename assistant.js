@@ -20,7 +20,7 @@ const HELP = `Reddit newsletter assistant tool
 
 Usage: node assistant.js <action> [arguments] [--json]
 
-Runs go through the newsletter bridge on this PC, the same way the phone's requests do.
+Runs, stops and schedules go through the bridge on this PC, the same way the phone's requests do.
 
   help                                   This list
   status                                 The bridge and the current or last run
@@ -28,7 +28,7 @@ Runs go through the newsletter bridge on this PC, the same way the phone's reque
                                          (--no-send: make it without emailing)
   run custom <sub,sub,...> [--posts N] [--comments N] [--sort S] [--timeframe T] [--title T] [--no-send]
                                          A one-off newsletter from the subreddits given
-  stop                                   Stop the run that is going
+  stop                                   Stop the current run
   settings [daily|weekly|shared]         Show settings (all three when none is given)
   set daily|weekly|shared <key>=<value> ...
                                          Change settings. daily/weekly: posts, comments, sort, timeframe,
@@ -51,8 +51,8 @@ Runs go through the newsletter bridge on this PC, the same way the phone's reque
   issues                                 The issues on Google Drive, newest first
   issue <file>                           One issue's subreddits and stories
   delete <file> ...                      Delete issues from Google Drive (needs James's yes)
-  log [N] [--run]                        The bridge's last N log lines (default 20); --run: the last
-                                         newsletter run's own log instead
+  log [N] [--run]                        The bridge's last N log lines (default 20); --run shows
+                                         the last run's log instead
 
 Choices: sort ${ENUMS.sort.join('|')}; timeframe ${ENUMS.timeframe.join('|')};
 commentStyle ${ENUMS.commentStyle.join('|')}; sourceMode ${ENUMS.sourceMode.join('|')};
@@ -67,7 +67,7 @@ export function loadSettings() {
     const other = process.env.JLAUNCHER_BRIDGE_SETTINGS;
     const local = other ? path.dirname(path.resolve(other)) : path.join(process.env.LOCALAPPDATA ?? path.join(os.homedir(), '.local', 'share'), 'JLauncher');
     const file = other ? path.resolve(other) : path.join(local, 'newsletter-bridge.json');
-    if (!fs.existsSync(file)) fail(`The bridge's settings file is missing (${file}).`);
+    if (!fs.existsSync(file)) fail(`Bridge settings file not found: ${file}.`);
     const settings = JSON.parse(fs.readFileSync(file, 'utf8'));
     if (!settings.url || !settings.key) fail(`The bridge's settings file needs "url" and "key".`);
     return { ...settings, localFolder: local };
@@ -85,7 +85,7 @@ function parseValue(raw) {
 }
 
 function parsePairs(pairs) {
-    if (!pairs.length) fail('Give at least one key=value.');
+    if (!pairs.length) fail('No settings given. Pass at least one key=value.');
     return pairs.map(p => {
         const i = p.indexOf('=');
         if (i < 1) fail(`"${p}" is not key=value.`);
@@ -102,14 +102,22 @@ export function settingsFromPairs(pairs, kind) {
         if (key in keys.reddit) out.reddit[key] = value;
         else if (key in keys.epub) out.epub[key] = value;
         else if (kind === 'profile' && key in DEFAULT_KEYS) (out.reddit.defaults ??= {})[key] = value;
-        else fail(`Unknown setting "${key}" for ${kind === 'shared' ? 'shared' : 'a newsletter'}.`);
+        else fail(`Unknown setting "${key}" for ${kind === 'shared' ? 'shared' : 'daily/weekly'}. Run "help" to see valid keys.`);
     }
     const clean = cleanSettings(out, kind);
     for (const [key, value] of pairs) {
         const got = clean.reddit[key] ?? clean.epub[key] ?? clean.reddit.defaults?.[key];
-        if (got === undefined) fail(`"${value}" is not a valid value for ${key}.`);
+        if (got === undefined) fail(`"${value}" is not a valid value for ${key}.${hint(key)}`);
     }
     return out;
+}
+
+function hint(key) {
+    const type = DEFAULT_KEYS[key] ?? KEYS.profile.reddit[key] ?? KEYS.shared.reddit[key] ?? KEYS.shared.epub[key] ?? KEYS.profile.epub[key];
+    if (ENUMS[type]) return ` Use: ${ENUMS[type].join(', ')}.`;
+    if (type === 'bool') return ' Use: true or false.';
+    if (type === 'int') return ' Use a whole number from 0 to 1000.';
+    return '';
 }
 
 function fmtTime(ms) {
@@ -200,7 +208,7 @@ export class Assistant {
     async bridgeWarning() {
         const seen = (await this.get('bridge'))?.seen;
         if (!seen || Date.now() - seen > STALE_MS) {
-            return `Warning: the bridge on the PC was last heard from ${ago(seen)}, so this may not happen until it is running again (run requests older than an hour are dropped).`;
+            return `Warning: ${seen ? `the bridge was last heard from ${ago(seen)}` : 'the bridge has never reported in'}; this waits until it is running (run requests expire after 1 hour).`;
         }
         return null;
     }
@@ -210,7 +218,7 @@ export class Assistant {
     async status() {
         const [bridge, status] = await Promise.all([this.get('bridge'), this.get('status')]);
         const s = status ?? {};
-        const lines = [`Bridge: last heard from ${ago(bridge?.seen)}${bridge?.seen && Date.now() - bridge.seen > STALE_MS ? ' (not running?)' : ''}`];
+        const lines = [`Bridge: ${bridge?.seen ? `last heard from ${ago(bridge.seen)}${Date.now() - bridge.seen > STALE_MS ? ' (not running?)' : ''}` : 'never seen (not running?)'}`];
         if (!s.state) lines.push('No run yet.');
         else {
             const running = s.state === 'running';
@@ -230,7 +238,7 @@ export class Assistant {
         if (flags['no-send']) req.send = false;
         if (profile === CUSTOM) {
             const subs = (args[1] ?? '').split(',').map(s => s.trim().replace(/^r\//, '')).filter(Boolean);
-            if (!subs.length) fail('Give the subreddits, comma separated: run custom worldnews,science');
+            if (!subs.length) fail('No subreddits given. Pass a comma-separated list, e.g.: run custom worldnews,science');
             const pairs = [];
             for (const k of ['posts', 'comments', 'sort', 'timeframe', 'title']) if (flags[k] !== undefined) pairs.push([ALIASES[k] ?? k, flags[k]]);
             const settings = pairs.length ? settingsFromPairs(pairs, 'profile') : { reddit: {}, epub: {} };
@@ -240,16 +248,16 @@ export class Assistant {
             req.settings = settings;
         }
         const status = await this.get('status');
-        if (status?.state === 'running') fail(`A ${status.profile} run is going (${status.percent ?? 0}%). Stop it first or wait.`);
+        if (status?.state === 'running') fail(`A ${status.profile} run is already running (${status.percent ?? 0}%). Run "stop" first or wait.`);
         const id = await this.post('requests', req);
         const warn = await this.bridgeWarning();
-        this.say([`Asked the bridge to make the ${profile} newsletter${req.send === false ? ' without emailing it' : ''}. Follow it with: status`, warn].filter(Boolean).join('\n'),
+        this.say([`Asked the bridge to make the ${profile} newsletter${req.send === false ? ' without emailing it' : ''}. Check progress with: status`, warn].filter(Boolean).join('\n'),
             { requested: true, id, profile, send: req.send !== false, warning: warn });
     }
 
     async stop() {
         const status = await this.get('status');
-        if (status?.state !== 'running') return this.say('No run is going.', { requested: false });
+        if (status?.state !== 'running') return this.say('No run is in progress.', { requested: false });
         await this.post('requests', { type: 'stop', at: Date.now() });
         const warn = await this.bridgeWarning();
         this.say([`Asked the bridge to stop the ${status.profile} run.`, warn].filter(Boolean).join('\n'), { requested: true, warning: warn });
@@ -295,30 +303,31 @@ export class Assistant {
         let next;
         let done;
         if (verb === 'add') {
-            if (!names.length) fail('Give the subreddits to add.');
+            if (!names.length) fail(`No subreddits given. Use: subs ${profile} add <name> ...`);
             const bad = names.filter(n => !cleanSubreddit(n));
             if (bad.length) fail(`Not a subreddit name: ${bad.join(', ')}.`);
             const fresh = names.filter(n => !current.some(e => same(e, n)));
             next = [...current, ...fresh];
             done = fresh.length ? `Added ${fresh.join(', ')} to ${profile}.` : `${profile} already has ${names.join(', ')}.`;
         } else if (verb === 'remove') {
-            if (!names.length) fail('Give the subreddits to remove.');
+            if (!names.length) fail(`No subreddits given. Use: subs ${profile} remove <name> ...`);
             const missing = names.filter(n => !current.some(e => same(e, n)));
-            if (missing.length) fail(`${profile} has no ${missing.join(', ')}.`);
+            if (missing.length) fail(`Not in ${profile}: ${missing.join(', ')}. Run "subs ${profile}" to list them.`);
             next = current.filter(e => !names.some(n => same(e, n)));
             if (!next.length) fail('A newsletter needs at least one subreddit.');
             done = `Removed ${names.join(', ')} from ${profile}.`;
         } else if (verb === 'set') {
             const name = names[0];
             const i = current.findIndex(e => name && same(e, name));
-            if (i < 0) fail(`${profile} has no ${name ?? 'subreddit given'}.`);
+            if (!name) fail(`No subreddit given. Use: subs ${profile} set <name> <key>=<value> ...`);
+            if (i < 0) fail(`Not in ${profile}: ${name}. Run "subs ${profile}" to list them.`);
             const pairs = parsePairs(args.slice(3));
             const entry = typeof current[i] === 'string' ? { name: current[i] } : { ...current[i] };
             for (const [k, v] of pairs) {
-                if (!(k in DEFAULT_KEYS)) fail(`Unknown subreddit setting "${k}".`);
+                if (!(k in DEFAULT_KEYS)) fail(`Unknown subreddit setting "${k}". Run "help" to see valid keys.`);
                 if (v === 'default') delete entry[k];
                 else {
-                    if (cleanSubreddit({ name: 'xx', [k]: v })?.[k] === undefined) fail(`"${v}" is not a valid value for ${k}.`);
+                    if (cleanSubreddit({ name: 'xx', [k]: v })?.[k] === undefined) fail(`"${v}" is not a valid value for ${k}.${hint(k)} Or "default" to clear it.`);
                     entry[k] = v;
                 }
             }
@@ -351,7 +360,7 @@ export class Assistant {
         const base = `schedule/${profile}`;
         const current = (await this.get(base)) ?? {};
         const keep = { time: current.time ?? '07:00', weekday: current.weekday ?? 1 };
-        const time = t => (/^([01]?\d|2[0-3]):[0-5]\d$/.test(t ?? '') ? t.padStart(5, '0') : fail(`"${t ?? ''}" is not a time like 07:30.`));
+        const time = t => (/^([01]?\d|2[0-3]):[0-5]\d$/.test(t ?? '') ? t.padStart(5, '0') : fail(`${t ? `"${t}" is not a valid time` : 'No time given'}. Use 24-hour HH:MM, e.g. 07:30.`));
         let msg;
         if (what === 'off') {
             await this.bridge.request('PATCH', base, { repeat: 'off', ...keep, updatedAt: Date.now() });
@@ -362,23 +371,23 @@ export class Assistant {
             msg = `${profile} now runs every day at ${t}.`;
         } else if (what === 'weekly') {
             const day = WEEKDAYS.indexOf((args[2] ?? '').slice(0, 3).toLowerCase());
-            if (day < 0) fail(`"${args[2] ?? ''}" is not a weekday (mon..sun).`);
+            if (day < 0) fail(`${args[2] ? `"${args[2]}" is not a weekday` : 'No weekday given'}. Use mon..sun.`);
             const t = time(args[3]);
             await this.bridge.request('PATCH', base, { repeat: 'weekly', weekday: day + 1, time: t, updatedAt: Date.now() });
             msg = `${profile} now runs every ${WEEKDAYS[day]} at ${t}.`;
         } else if (what === 'once') {
             const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{1,2}):(\d{2})$/.exec((args.slice(2).join(' ') || '').trim());
-            if (!m) fail('Give the time as "YYYY-MM-DD HH:MM".');
+            if (!m) fail('Invalid or missing time. Use "YYYY-MM-DD HH:MM".');
             const at = new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]).getTime();
-            if (!(at > Date.now())) fail('That time has passed.');
+            if (!(at > Date.now())) fail('That time is in the past. Give a future "YYYY-MM-DD HH:MM".');
             const id = await this.post(`${base}/once`, flags['no-send'] ? { at, send: false } : { at, send: true });
             msg = `${profile} will run once at ${fmtTime(at)}${flags['no-send'] ? ' without emailing it' : ''} (id ${id}).`;
         } else if (what === 'cancel') {
             const id = args[2];
-            if (!id || !current.once?.[id]) fail(`${profile} has no one-off run "${id ?? ''}". See: schedule`);
+            if (!id || !current.once?.[id]) fail(`${id ? `${profile} has no one-off run "${id}"` : 'No run id given'}. Run "schedule" to see the ids.`);
             await this.bridge.request('DELETE', `${base}/once/${id}`);
             msg = `Cancelled the ${profile} run for ${fmtTime(typeof current.once[id] === 'number' ? current.once[id] : current.once[id].at)}.`;
-        } else fail('Use: schedule <daily|weekly> off | daily HH:MM | weekly <day> HH:MM | once "YYYY-MM-DD HH:MM" | cancel <id>');
+        } else fail(`${what ? `Unknown schedule action "${what}". ` : 'No schedule action given. '}Use: schedule <daily|weekly> off | daily HH:MM | weekly <day> HH:MM | once "YYYY-MM-DD HH:MM" [--no-send] | cancel <id>`);
         const warn = await this.bridgeWarning();
         this.say([msg, warn].filter(Boolean).join('\n'), { done: msg, warning: warn });
     }
@@ -404,10 +413,10 @@ export class Assistant {
     }
 
     issue(args) {
-        const file = args[0] ?? fail('Give the issue file, as issues lists it.');
-        if (path.basename(file) !== file || !file.endsWith('.epub')) fail('Give the issue file, as issues lists it.');
+        const file = args[0] ?? fail('No issue file given. Run "issues" to list them.');
+        if (path.basename(file) !== file || !file.endsWith('.epub')) fail(`"${file}" is not an issue file. Give a .epub file name from "issues", without a folder.`);
         const contents = path.join(this.bridge.drive, contentsName(file));
-        if (!fs.existsSync(path.join(this.bridge.drive, file))) fail(`No issue ${file} on Google Drive.`);
+        if (!fs.existsSync(path.join(this.bridge.drive, file))) fail(`Issue not found on Google Drive: ${file}. Run "issues" to list them.`);
         if (!fs.existsSync(contents)) fail(`${file} has no contents file.`);
         const data = JSON.parse(fs.readFileSync(contents, 'utf8'));
         const subs = data.subreddits ?? [];
@@ -422,10 +431,10 @@ export class Assistant {
     }
 
     async delete(args) {
-        if (!args.length) fail('Give the issue files to delete, as issues lists them.');
+        if (!args.length) fail('No issue files given. Run "issues" to list them.');
         const issues = this.listIssues() ?? fail('Google Drive is not running here, so issues cannot be deleted now.');
         const missing = args.filter(f => !issues.some(i => i.file === f));
-        if (missing.length) fail(`No such issue: ${missing.join(', ')}.`);
+        if (missing.length) fail(`Issue not found: ${missing.join(', ')}. Run "issues" to list them.`);
         await this.bridge.deleteIssues(args);
         this.say(`Deleted ${args.join(', ')}.`, { deleted: args });
     }
@@ -463,7 +472,7 @@ export class Assistant {
             case 'issue': return this.issue(rest);
             case 'delete': return this.delete(rest);
             case 'log': return this.log(rest, flags);
-            default: fail(`Unknown action "${action}". Run: node assistant.js help`);
+            default: fail(`${action ? `Unknown action "${action}"` : 'No action given'}. Run: node assistant.js help`);
         }
     }
 }

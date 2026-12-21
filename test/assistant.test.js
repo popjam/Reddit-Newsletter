@@ -95,12 +95,12 @@ test('run, custom run and stop send the same requests the phone does', async () 
         assert.equal(reqs[1].settings.epub.title, 'Mine');
         assert.equal(reqs[1].send, undefined);
 
-        await assert.rejects(t.a.dispatch(['run', 'custom', 'bad name!']), /Not a subreddit/);
+        await assert.rejects(t.a.dispatch(['run', 'custom', 'bad name!']), /Invalid subreddit name|Not a subreddit/);
         await assert.rejects(t.a.dispatch(['run', 'custom', 'news', '--sort', 'best']), /not a valid value/);
         await assert.rejects(t.a.dispatch(['run', 'monthly']), /Expected/);
 
         t.nl().status = { state: 'running', profile: 'weekly', percent: 40, stage: 'subreddits', subreddit: 'news', index: 2, total: 5 };
-        await assert.rejects(t.a.dispatch(['run', 'daily']), /run is going/);
+        await assert.rejects(t.a.dispatch(['run', 'daily']), /already running/);
         await t.a.dispatch(['status']);
         assert.match(t.lines.at(-1), /Current run: weekly, running, 40%/);
         await t.a.dispatch(['stop']);
@@ -144,7 +144,7 @@ test('set and subs change only the settings files, keeping secrets', async () =>
         await t.a.dispatch(['subs', 'daily', 'remove', 'books', 'worldnews']);
         assert.deepEqual(t.read('daily.json').reddit.subreddits, ['science']);
         await assert.rejects(t.a.dispatch(['subs', 'daily', 'remove', 'science']), /at least one/);
-        await assert.rejects(t.a.dispatch(['subs', 'daily', 'remove', 'nope']), /has no nope/);
+        await assert.rejects(t.a.dispatch(['subs', 'daily', 'remove', 'nope']), /Not in daily: nope/);
 
         await t.a.dispatch(['settings']);
         const shown = t.lines.at(-1);
@@ -180,8 +180,8 @@ test('schedule writes what the phone writes and keeps one-off runs', async () =>
         assert.deepEqual(Object.keys(t.nl().schedule.daily.once ?? {}), []);
         await t.a.dispatch(['schedule', 'daily', 'off']);
         assert.equal(t.nl().schedule.daily.repeat, 'off');
-        await assert.rejects(t.a.dispatch(['schedule', 'daily', 'once', '2020-01-01 10:00']), /passed/);
-        await assert.rejects(t.a.dispatch(['schedule', 'daily', 'daily', '25:00']), /not a time/);
+        await assert.rejects(t.a.dispatch(['schedule', 'daily', 'once', '2020-01-01 10:00']), /in the past/);
+        await assert.rejects(t.a.dispatch(['schedule', 'daily', 'daily', '25:00']), /not a valid time/);
     } finally { t.done(); }
 });
 
@@ -192,8 +192,8 @@ test('issues, issue contents and delete', async () => {
         assert.match(t.lines.at(-1), /^2026-12-02 10:00\s+weekly/);
         await t.a.dispatch(['issue', 'daily_2026-12-01_10-00.epub']);
         assert.match(t.lines.at(-1), /r\/worldnews\n {2}A story {2}\(5 points, 2 comments\)/);
-        await assert.rejects(t.a.dispatch(['issue', '../x.epub']), /as issues lists it/);
-        await assert.rejects(t.a.dispatch(['delete', 'daily_2026-12-09_10-00.epub']), /No such issue/);
+        await assert.rejects(t.a.dispatch(['issue', '../x.epub']), /is not an issue file/);
+        await assert.rejects(t.a.dispatch(['delete', 'daily_2026-12-09_10-00.epub']), /Issue not found/);
         await t.a.dispatch(['delete', 'daily_2026-12-01_10-00.epub']);
         assert.deepEqual(fs.readdirSync(t.drive), ['weekly_2026-12-02_10-00.epub']);
         assert.equal(t.nl().issues.length, 1);
